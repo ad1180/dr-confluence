@@ -1,0 +1,68 @@
+variable "aws_region" {
+  description = "AWS region for the bucket and the daily job. CloudFront itself is global."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "project_name" {
+  description = "Short name used on AWS resources."
+  type        = string
+  default     = "confluence-dr"
+}
+
+variable "bucket_name" {
+  description = "Globally unique S3 bucket name, for example furqan-confluence-dr-test."
+  type        = string
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.bucket_name))
+    error_message = "Use a lowercase bucket name, 3-63 characters, with letters, numbers, dots, and hyphens."
+  }
+}
+
+variable "basic_auth_username" {
+  description = "Shared username the browser will ask for."
+  type        = string
+  default     = "team"
+  validation {
+    condition     = length(var.basic_auth_username) > 0 && !strcontains(var.basic_auth_username, ":")
+    error_message = "The username cannot be empty or contain a colon."
+  }
+}
+
+variable "basic_auth_password" {
+  description = "Shared password. Stored in Terraform state and in the CloudFront function."
+  type        = string
+  sensitive   = true
+  validation {
+    condition     = length(var.basic_auth_password) >= 12 && !strcontains(var.basic_auth_password, ":")
+    error_message = "Use a password of at least 12 characters, with no colon."
+  }
+}
+
+variable "retention_days" {
+  description = "How many daily folders to keep. The export script deletes older ones."
+  type        = number
+  default     = 14
+  validation {
+    condition     = var.retention_days >= 1 && var.retention_days <= 90
+    error_message = "Keep between 1 and 90 daily copies."
+  }
+}
+
+variable "enable_daily_job" {
+  description = "Create the scheduled Fargate task. Leave false until the laptop export works."
+  type        = bool
+  default     = false
+}
+
+variable "schedule_expression" {
+  description = "EventBridge schedule in UTC. The default is 06:00 UTC every day."
+  type        = string
+  default     = "cron(0 6 * * ? *)"
+}
+
+variable "force_destroy" {
+  description = "Allow terraform destroy to delete the bucket even when copies are in it. Leave false on a real account."
+  type        = bool
+  default     = false
+}

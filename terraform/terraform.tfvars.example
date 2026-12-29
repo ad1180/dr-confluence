@@ -1,0 +1,7 @@
+aws_region           = "us-east-1"
+bucket_name           = "your-unique-name-confluence-dr"
+basic_auth_username   = "team"
+basic_auth_password   = "replace-with-a-long-shared-password"
+retention_days        = 14
+enable_daily_job      = false
+schedule_expression   = "cron(0 6 * * ? *)"

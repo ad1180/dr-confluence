@@ -1,0 +1,26 @@
+// Asks the browser for the shared username and password before any file is sent.
+// CloudFront Functions cannot read Secrets Manager, so the check value is baked in.
+function handler(event) {
+  var request = event.request;
+  var headers = request.headers;
+  var expected = "Basic ${auth_b64}";
+  var expectedLower = "basic ${auth_b64}";
+  var got = headers.authorization && headers.authorization.value;
+
+  if (!got || (got !== expected && got !== expectedLower)) {
+    return {
+      statusCode: 401,
+      statusDescription: "Unauthorized",
+      headers: {
+        "www-authenticate": { value: "Basic realm=\"Confluence copy\"" },
+        "cache-control": { value: "no-store" },
+        "content-type": { value: "text/plain; charset=utf-8" }
+      },
+      body: "Authentication required"
+    };
+  }
+
+  // S3 would reject the request if it saw this Basic header.
+  delete request.headers.authorization;
+  return request;
+}

@@ -1,0 +1,13 @@
+.env
+secret.json
+.venv/
+export/
+__pycache__/
+*.pyc
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+terraform.tfvars
+run-task.generated.json
+.DS_Store
