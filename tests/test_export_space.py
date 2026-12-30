@@ -88,6 +88,15 @@ class ExportSpaceTests(unittest.TestCase):
         self.assertIn('href="daily/2026-12-29/index.html"', page)
         self.assertIn("TEAM", page)
 
+    def test_zip_site_root_finds_space_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "space.zip"
+            with zipfile.ZipFile(raw, "w") as archive:
+                archive.writestr("TEAM/index.html", "<html></html>")
+                archive.writestr("TEAM/Page_1.html", "hello")
+            with zipfile.ZipFile(raw) as archive:
+                self.assertEqual(export_space.zip_site_root(archive), ["TEAM"])
+
     def test_content_type_html(self):
         self.assertTrue(export_space.content_type(Path("index.html")).startswith("text/html"))
 

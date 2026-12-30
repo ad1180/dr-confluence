@@ -1,102 +1,77 @@
-# The daily job is off until enable_daily_job is true.
-# A few GB will not reliably finish inside Lambda's 15 minute limit, so this
-# uses Fargate in the account's default VPC. A public IP lets the task reach
-# Confluence and AWS APIs without a NAT gateway.
+# Weekly copy. Off until enable_weekly_job is true.
+# Step Functions starts the export, waits while Confluence builds the zip,
+# then Lambda downloads the zip and uploads the HTML files to S3.
+# Lambda disk is 10 GB, so the zip itself must stay under that.
 
-data "aws_vpc" "default" {
-  count   = var.enable_daily_job ? 1 : 0
-  default = true
-}
-
-data "aws_subnets" "default" {
-  count = var.enable_daily_job ? 1 : 0
-  filter {
-    name   = "vpc-id"
-    values = [data.aws_vpc.default[0].id]
-  }
-}
-
-resource "aws_ecr_repository" "export" {
-  count                = var.enable_daily_job ? 1 : 0
-  name                 = var.project_name
-  image_tag_mutability = "MUTABLE"
-  force_delete         = true
-}
-
-resource "aws_ecs_cluster" "export" {
-  count = var.enable_daily_job ? 1 : 0
-  name  = var.project_name
-}
-
-resource "aws_cloudwatch_log_group" "export" {
-  count             = var.enable_daily_job ? 1 : 0
-  name              = "/ecs/${var.project_name}"
-  retention_in_days = 14
+locals {
+  lambda_zip = "${path.module}/lambda.zip"
 }
 
 resource "aws_secretsmanager_secret" "confluence" {
-  count                   = var.enable_daily_job ? 1 : 0
+  count                   = var.enable_weekly_job ? 1 : 0
   name                    = "${var.project_name}/export"
   recovery_window_in_days = 0
   description             = "Confluence site, email, classic API token, and space key for the HTML export."
 }
 
-resource "aws_iam_role" "task_execution" {
-  count = var.enable_daily_job ? 1 : 0
-  name  = "${var.project_name}-execution"
+resource "aws_cloudwatch_log_group" "start" {
+  count             = var.enable_weekly_job ? 1 : 0
+  name              = "/aws/lambda/${var.project_name}-start"
+  retention_in_days = 14
+}
+
+resource "aws_cloudwatch_log_group" "check" {
+  count             = var.enable_weekly_job ? 1 : 0
+  name              = "/aws/lambda/${var.project_name}-check"
+  retention_in_days = 14
+}
+
+resource "aws_cloudwatch_log_group" "publish" {
+  count             = var.enable_weekly_job ? 1 : 0
+  name              = "/aws/lambda/${var.project_name}-publish"
+  retention_in_days = 14
+}
+
+resource "aws_cloudwatch_log_group" "states" {
+  count             = var.enable_weekly_job ? 1 : 0
+  name              = "/aws/vendedlogs/states/${var.project_name}"
+  retention_in_days = 14
+}
+
+resource "aws_iam_role" "lambda" {
+  count = var.enable_weekly_job ? 1 : 0
+  name  = "${var.project_name}-lambda"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
-      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Principal = { Service = "lambda.amazonaws.com" }
       Action    = "sts:AssumeRole"
     }]
   })
 }
 
-resource "aws_iam_role_policy_attachment" "task_execution" {
-  count      = var.enable_daily_job ? 1 : 0
-  role       = aws_iam_role.task_execution[0].name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+resource "aws_iam_role_policy_attachment" "lambda_logs" {
+  count      = var.enable_weekly_job ? 1 : 0
+  role       = aws_iam_role.lambda[0].name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-resource "aws_iam_role_policy" "read_secret" {
-  count = var.enable_daily_job ? 1 : 0
-  name  = "${var.project_name}-read-secret"
-  role  = aws_iam_role.task_execution[0].id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "secretsmanager:GetSecretValue"
-      Resource = aws_secretsmanager_secret.confluence[0].arn
-    }]
-  })
-}
-
-resource "aws_iam_role" "task" {
-  count = var.enable_daily_job ? 1 : 0
-  name  = "${var.project_name}-task"
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "ecs-tasks.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy" "write_site" {
-  count = var.enable_daily_job ? 1 : 0
-  name  = "${var.project_name}-write-site"
-  role  = aws_iam_role.task[0].id
+resource "aws_iam_role_policy" "lambda_work" {
+  count = var.enable_weekly_job ? 1 : 0
+  name  = "${var.project_name}-lambda-work"
+  role  = aws_iam_role.lambda[0].id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["s3:ListBucket"]
+        Action   = "secretsmanager:GetSecretValue"
+        Resource = aws_secretsmanager_secret.confluence[0].arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = "s3:ListBucket"
         Resource = aws_s3_bucket.site.arn
       },
       {
@@ -113,72 +88,237 @@ resource "aws_iam_role_policy" "write_site" {
   })
 }
 
-resource "aws_security_group" "task" {
-  count       = var.enable_daily_job ? 1 : 0
-  name        = "${var.project_name}-export"
-  description = "Outbound HTTPS for the Confluence export task"
-  vpc_id      = data.aws_vpc.default[0].id
+resource "aws_lambda_function" "start" {
+  count            = var.enable_weekly_job ? 1 : 0
+  function_name    = "${var.project_name}-start"
+  role             = aws_iam_role.lambda[0].arn
+  filename         = local.lambda_zip
+  source_code_hash = filebase64sha256(local.lambda_zip)
+  handler          = "lambda_handler.start"
+  runtime          = "python3.12"
+  timeout          = 60
+  memory_size      = 256
 
-  egress {
-    description      = "HTTPS to Confluence, S3, ECR, and CloudWatch"
-    from_port        = 443
-    to_port          = 443
-    protocol         = "tcp"
-    cidr_blocks      = ["0.0.0.0/0"]
-    ipv6_cidr_blocks = ["::/0"]
+  environment {
+    variables = {
+      SECRET_ARN = aws_secretsmanager_secret.confluence[0].arn
+    }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.start]
+
+  lifecycle {
+    precondition {
+      condition     = fileexists(local.lambda_zip)
+      error_message = "Build the Lambda package first: py -3 build_lambda.py"
+    }
   }
 }
 
-resource "aws_ecs_task_definition" "export" {
-  count                    = var.enable_daily_job ? 1 : 0
-  family                   = var.project_name
-  requires_compatibilities = ["FARGATE"]
-  network_mode             = "awsvpc"
-  cpu                      = "1024"
-  memory                   = "2048"
-  execution_role_arn       = aws_iam_role.task_execution[0].arn
-  task_role_arn            = aws_iam_role.task[0].arn
+resource "aws_lambda_function" "check" {
+  count            = var.enable_weekly_job ? 1 : 0
+  function_name    = "${var.project_name}-check"
+  role             = aws_iam_role.lambda[0].arn
+  filename         = local.lambda_zip
+  source_code_hash = filebase64sha256(local.lambda_zip)
+  handler          = "lambda_handler.check"
+  runtime          = "python3.12"
+  timeout          = 60
+  memory_size      = 256
 
-  runtime_platform {
-    operating_system_family = "LINUX"
-    cpu_architecture        = "X86_64"
+  environment {
+    variables = {
+      SECRET_ARN = aws_secretsmanager_secret.confluence[0].arn
+    }
   }
+
+  depends_on = [aws_cloudwatch_log_group.check]
+
+  lifecycle {
+    precondition {
+      condition     = fileexists(local.lambda_zip)
+      error_message = "Build the Lambda package first: py -3 build_lambda.py"
+    }
+  }
+}
+
+resource "aws_lambda_function" "publish" {
+  count            = var.enable_weekly_job ? 1 : 0
+  function_name    = "${var.project_name}-publish"
+  role             = aws_iam_role.lambda[0].arn
+  filename         = local.lambda_zip
+  source_code_hash = filebase64sha256(local.lambda_zip)
+  handler          = "lambda_handler.publish"
+  runtime          = "python3.12"
+  timeout          = 900
+  memory_size      = 2048
 
   ephemeral_storage {
-    size_in_gib = 40
+    size = 10240
   }
 
-  container_definitions = jsonencode([
-    {
-      name      = "export"
-      image     = "${aws_ecr_repository.export[0].repository_url}:latest"
-      essential = true
-      environment = [
-        { name = "S3_BUCKET", value = aws_s3_bucket.site.bucket },
-        { name = "AWS_REGION", value = var.aws_region },
-        { name = "AWS_DEFAULT_REGION", value = var.aws_region },
-        { name = "RETENTION_DAYS", value = tostring(var.retention_days) }
-      ]
-      secrets = [
-        { name = "CONFLUENCE_BASE_URL", valueFrom = "${aws_secretsmanager_secret.confluence[0].arn}:confluence_base_url::" },
-        { name = "CONFLUENCE_EMAIL", valueFrom = "${aws_secretsmanager_secret.confluence[0].arn}:confluence_email::" },
-        { name = "CONFLUENCE_API_TOKEN", valueFrom = "${aws_secretsmanager_secret.confluence[0].arn}:confluence_api_token::" },
-        { name = "CONFLUENCE_SPACE_KEY", valueFrom = "${aws_secretsmanager_secret.confluence[0].arn}:space_key::" }
-      ]
-      logConfiguration = {
-        logDriver = "awslogs"
-        options = {
-          awslogs-group         = aws_cloudwatch_log_group.export[0].name
-          awslogs-region        = var.aws_region
-          awslogs-stream-prefix = "export"
+  environment {
+    variables = {
+      SECRET_ARN       = aws_secretsmanager_secret.confluence[0].arn
+      S3_BUCKET        = aws_s3_bucket.site.bucket
+      RETENTION_COPIES = tostring(var.retention_copies)
+    }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.publish]
+
+  lifecycle {
+    precondition {
+      condition     = fileexists(local.lambda_zip)
+      error_message = "Build the Lambda package first: py -3 build_lambda.py"
+    }
+  }
+}
+
+resource "aws_iam_role" "states" {
+  count = var.enable_weekly_job ? 1 : 0
+  name  = "${var.project_name}-states"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "states.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "states_invoke" {
+  count = var.enable_weekly_job ? 1 : 0
+  name  = "${var.project_name}-invoke"
+  role  = aws_iam_role.states[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = "lambda:InvokeFunction"
+        Resource = [
+          aws_lambda_function.start[0].arn,
+          aws_lambda_function.check[0].arn,
+          aws_lambda_function.publish[0].arn
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogDelivery",
+          "logs:GetLogDelivery",
+          "logs:UpdateLogDelivery",
+          "logs:DeleteLogDelivery",
+          "logs:ListLogDeliveries",
+          "logs:PutResourcePolicy",
+          "logs:DescribeResourcePolicies",
+          "logs:DescribeLogGroups"
+        ]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_sfn_state_machine" "weekly" {
+  count    = var.enable_weekly_job ? 1 : 0
+  name     = "${var.project_name}-weekly"
+  role_arn = aws_iam_role.states[0].arn
+  type     = "STANDARD"
+
+  definition = jsonencode({
+    Comment        = "Weekly Confluence HTML copy"
+    StartAt        = "StartExport"
+    TimeoutSeconds = 7200
+    States = {
+      StartExport = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = aws_lambda_function.start[0].arn
+          Payload      = {}
         }
+        ResultSelector = {
+          "poll_url.$" = "$.Payload.poll_url"
+        }
+        ResultPath = "$.export"
+        Next       = "WaitForExport"
+        Retry = [{
+          ErrorEquals     = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"]
+          IntervalSeconds = 5
+          MaxAttempts     = 2
+          BackoffRate     = 2
+        }]
+      }
+      WaitForExport = {
+        Type    = "Wait"
+        Seconds = 15
+        Next    = "CheckExport"
+      }
+      CheckExport = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = aws_lambda_function.check[0].arn
+          Payload = {
+            "poll_url.$" = "$.export.poll_url"
+          }
+        }
+        ResultSelector = {
+          "complete.$"     = "$.Payload.complete"
+          "download_url.$" = "$.Payload.download_url"
+        }
+        ResultPath = "$.status"
+        Next       = "ExportReady"
+        Retry = [{
+          ErrorEquals     = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"]
+          IntervalSeconds = 5
+          MaxAttempts     = 2
+          BackoffRate     = 2
+        }]
+      }
+      ExportReady = {
+        Type = "Choice"
+        Choices = [{
+          Variable      = "$.status.complete"
+          BooleanEquals = true
+          Next          = "PublishExport"
+        }]
+        Default = "WaitForExport"
+      }
+      PublishExport = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = aws_lambda_function.publish[0].arn
+          Payload = {
+            "download_url.$" = "$.status.download_url"
+          }
+        }
+        End = true
+        Retry = [{
+          ErrorEquals     = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"]
+          IntervalSeconds = 10
+          MaxAttempts     = 1
+          BackoffRate     = 2
+        }]
       }
     }
-  ])
+  })
+
+  logging_configuration {
+    log_destination        = "${aws_cloudwatch_log_group.states[0].arn}:*"
+    include_execution_data = false
+    level                  = "ERROR"
+  }
+
+  depends_on = [aws_iam_role_policy.states_invoke]
 }
 
 resource "aws_iam_role" "events" {
-  count = var.enable_daily_job ? 1 : 0
+  count = var.enable_weekly_job ? 1 : 0
   name  = "${var.project_name}-schedule"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -190,73 +330,30 @@ resource "aws_iam_role" "events" {
   })
 }
 
-resource "aws_iam_role_policy" "events_run" {
-  count = var.enable_daily_job ? 1 : 0
-  name  = "${var.project_name}-run-task"
+resource "aws_iam_role_policy" "events_start" {
+  count = var.enable_weekly_job ? 1 : 0
+  name  = "${var.project_name}-start-weekly"
   role  = aws_iam_role.events[0].id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = "ecs:RunTask"
-        Resource = aws_ecs_task_definition.export[0].arn
-        Condition = {
-          ArnEquals = { "ecs:cluster" = aws_ecs_cluster.export[0].arn }
-        }
-      },
-      {
-        Effect = "Allow"
-        Action = "iam:PassRole"
-        Resource = [
-          aws_iam_role.task_execution[0].arn,
-          aws_iam_role.task[0].arn
-        ]
-      }
-    ]
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "states:StartExecution"
+      Resource = aws_sfn_state_machine.weekly[0].arn
+    }]
   })
 }
 
-resource "aws_cloudwatch_event_rule" "daily" {
-  count               = var.enable_daily_job ? 1 : 0
-  name                = "${var.project_name}-daily"
-  description         = "Export the Confluence space HTML copy"
+resource "aws_cloudwatch_event_rule" "weekly" {
+  count               = var.enable_weekly_job ? 1 : 0
+  name                = "${var.project_name}-weekly"
+  description         = "Export the Confluence space HTML copy once a week"
   schedule_expression = var.schedule_expression
 }
 
-resource "aws_cloudwatch_event_target" "daily" {
-  count    = var.enable_daily_job ? 1 : 0
-  rule     = aws_cloudwatch_event_rule.daily[0].name
-  arn      = aws_ecs_cluster.export[0].arn
+resource "aws_cloudwatch_event_target" "weekly" {
+  count    = var.enable_weekly_job ? 1 : 0
+  rule     = aws_cloudwatch_event_rule.weekly[0].name
+  arn      = aws_sfn_state_machine.weekly[0].arn
   role_arn = aws_iam_role.events[0].arn
-
-  ecs_target {
-    task_definition_arn = aws_ecs_task_definition.export[0].arn
-    task_count          = 1
-    launch_type         = "FARGATE"
-    platform_version    = "LATEST"
-
-    network_configuration {
-      subnets          = data.aws_subnets.default[0].ids
-      security_groups  = [aws_security_group.task[0].id]
-      assign_public_ip = true
-    }
-  }
-}
-
-resource "local_file" "run_task" {
-  count    = var.enable_daily_job ? 1 : 0
-  filename = "${path.module}/run-task.generated.json"
-  content = jsonencode({
-    cluster        = aws_ecs_cluster.export[0].name
-    launchType     = "FARGATE"
-    taskDefinition = aws_ecs_task_definition.export[0].family
-    networkConfiguration = {
-      awsvpcConfiguration = {
-        subnets        = data.aws_subnets.default[0].ids
-        securityGroups = [aws_security_group.task[0].id]
-        assignPublicIp = "ENABLED"
-      }
-    }
-  })
 }

@@ -1,21 +1,20 @@
 # Confluence HTML copy on AWS
 
-A daily, readable copy of one Confluence Cloud space. People open it in a browser if Confluence is down. The site asks for one shared username and password.
+A weekly, readable copy of one Confluence Cloud space. People open it in a browser if Confluence is down. The site asks for one shared username and password.
 
-This matches the choices we locked in:
+This matches the current requirements:
 
 - You can use **Space settings → Export space**, so the copy is Confluence’s own HTML export (page list, page links, and attachments).
-- The space is hundreds of pages, with attachments under a few GB.
 - The readable site is the goal. A restorable Confluence import is out of scope.
 - One shared password is used for the demo and for production.
-- 14 daily copies are kept. Older ones are deleted.
+- The copy runs once a week. S3 keeps two copies: this week and the previous week.
 
 ## What you get
 
 1. A Python script you can run on Windows now and on the Mac later.
 2. A private S3 bucket, served over HTTPS by CloudFront.
-3. A home page that lists each day. Each day is a full HTML export.
-4. An optional daily job that runs in AWS, so the laptop does not have to be on.
+3. A home page that lists each copy. Each copy is a full HTML export.
+4. An optional weekly job in AWS. Step Functions starts it, waits while Confluence builds the zip, and Lambda uploads the HTML files to S3. The laptop does not have to be on.
 
 The job has to succeed while Confluence is up. During an outage the team reads the latest copy that already finished.
 
@@ -34,12 +33,25 @@ There is no supported API for “export this space”. The script submits the sa
 
 ## Cost, roughly
 
-On a small test account, with the daily job left off:
+Prices below are London (`eu-west-2`) list prices in US dollars, before tax and before any account credits. The Billing console is the real number.
 
-- S3 storage is the main cost. A 3 GB export kept for 14 days is about 42 GB, around a dollar a month, plus a few cents to upload.
-- CloudFront for a team reading the site is usually small. A new account may have credits. The Billing console is the real number.
+Your personal space export on this machine is about 0.15 MB. Two copies of that are far below one cent a month of S3 storage.
 
-Leave `enable_daily_job = false` until you want the unattended run. That job is Fargate, which is not part of the free tier. At about half an hour a day it is often around a dollar a month. This design uses the default VPC and a public IP so you do not pay for a NAT gateway (that alone is about $30 a month).
+| Item | Rate used | Personal space, about 0.15 MB per copy | A 3 GB space, two copies |
+| --- | --- | --- | --- |
+| S3 storage | $0.024 per GB-month | under $0.01 | about $0.15 |
+| S3 uploads | $0.0053 per 1,000 writes | under $0.01 | a few cents, depending on file count |
+| CloudFront reads | first 1 TB a month free, then about $0.085 per GB in Europe | $0 while reads stay under 1 TB | $0 while reads stay under 1 TB |
+| Step Functions | 4,000 state changes a month free, then $0.025 per 1,000 | $0 for one run a week | $0 for one run a week |
+| Lambda | 1 million requests and 400,000 GB-seconds free each month, if that allowance still applies to the account | $0 if the free allowance applies | usually still inside that allowance for one run a week |
+| Secrets Manager | $0.40 per secret per month | $0.40 once the weekly job is on | $0.40 once the weekly job is on |
+| CloudWatch logs | small at this volume | under $0.05 | under $0.05 |
+
+With the weekly job off, the site is S3 plus CloudFront, and a space this small costs well under $1 a month.
+
+With the weekly job on, the steady charge is mostly the Secrets Manager secret, about $0.40 a month, plus a few cents of storage for a larger space. A new AWS account may use credits instead of the older free allowances. Check Billing after the first week.
+
+Lambda can hold a zip of up to 10 GB and one upload can run for up to 15 minutes. That is enough for the personal space. A work space of several GB also needs to finish the download and upload inside those limits.
 
 ## Part A — prove the export on your laptop
 
@@ -100,8 +112,10 @@ python export_space.py --preview
 If you already have a fresh folder in `export\site` and only want the preview, the command above exports again. To preview the folder you just made, without a second export:
 
 ```powershell
-py -3 -m http.server 8080 --bind 127.0.0.1 --directory export\site
+py -3 -m http.server 8080 --bind 127.0.0.1 --directory export\site\Project
 ```
+
+Use the folder that contains `index.html`. For the Project space that folder is `export\site\Project`.
 
 Open <http://127.0.0.1:8080/index.html>
 
@@ -128,7 +142,7 @@ python export_space.py --preview
 
 ## Part B — put one copy behind the shared password
 
-This creates the bucket and the website. It does not create the daily job yet.
+This creates the bucket and the website. It does not create the weekly job yet.
 
 ### 1. Install the AWS CLI and Terraform
 
@@ -150,7 +164,7 @@ aws configure
 aws sts get-caller-identity
 ```
 
-`aws configure` asks for the access key, the secret key, the region (`us-east-1` unless you chose another), and the output format (`json`). The identity command should print your account id.
+`aws configure` asks for the access key, the secret key, the region (`eu-west-2` for London, which is what this test account uses), and the output format (`json`). The identity command should print your account id.
 
 ### 3. Choose a bucket name and a password
 
@@ -162,7 +176,7 @@ copy terraform.tfvars.example terraform.tfvars
 notepad terraform.tfvars
 ```
 
-Set `bucket_name` and `basic_auth_password` (at least 12 characters, no colon). Leave `enable_daily_job = false`.
+Set `bucket_name` and `basic_auth_password` (at least 12 characters, no colon). Leave `enable_weekly_job = false`.
 
 `terraform.tfvars` holds the password. It is gitignored. Terraform also saves it in `terraform.tfstate` on this PC, and CloudFront stores the check value in the function. Anyone who can read those can see the password. That is the shared gate the ticket asked for. Keep the state file on your machine.
 
@@ -182,8 +196,9 @@ When it finishes, note `site_url`. It looks like `https://d111111abcdef8.cloudfr
 Put the same bucket name and region into `.env`:
 
 ```text
-AWS_REGION=us-east-1
+AWS_REGION=eu-west-2
 S3_BUCKET=the-bucket-name-from-terraform
+RETENTION_COPIES=2
 ```
 
 From the project folder, with the virtual environment active:
@@ -206,30 +221,46 @@ Until the first publish finishes, the home page says that no copy has been publi
 
 Uploading hundreds of small files can take a while. The script prints `25/400` style progress.
 
-## Part C — run it every day without the laptop
+## Part C — run it every week without the laptop
 
-Do this after Part A and Part B look right. On the test account this starts Fargate charges.
+Do this after Part A and Part B look right. Docker is not required.
 
-You need Docker Desktop. The image is built for Linux on Intel (`linux/amd64`), including from an Apple Silicon Mac.
+The weekly run is automatic after this setup:
 
-### 1. Turn the job on
+1. EventBridge starts the Step Functions workflow on Sunday at 06:00 UTC.
+2. Lambda asks Confluence to build the HTML export.
+3. Step Functions waits 15 seconds and checks again, until the zip is ready or 2 hours have passed.
+4. Lambda downloads the zip and uploads the HTML files to S3.
+5. The home page keeps the newest two dated copies. Older copies are deleted.
+
+### 1. Build the Lambda package
+
+From the project folder:
+
+```powershell
+cd C:\Users\furqa\confluence-dr
+py -3 build_lambda.py
+```
+
+This writes `terraform\lambda.zip`. Run it again whenever `export_space.py` or `lambda_handler.py` changes.
+
+### 2. Turn the job on
 
 In `terraform.tfvars`:
 
 ```hcl
-enable_daily_job = true
+enable_weekly_job = true
+retention_copies  = 2
 ```
 
-The schedule is 06:00 UTC every day. Change `schedule_expression` if you want another hour. EventBridge uses UTC, and the day-of-week field stays `?`.
+The schedule is Sunday 06:00 UTC. Change `schedule_expression` if you want another day. EventBridge uses UTC.
 
 ```powershell
 cd C:\Users\furqa\confluence-dr\terraform
 terraform apply
 ```
 
-This uses the account’s default VPC. If apply says there is no default VPC, stop and say so; the fix is to create a small network, which is a separate step.
-
-### 2. Store the Confluence token in AWS
+### 3. Store the Confluence token in AWS
 
 Create `secret.json` in the terraform folder (it is gitignored):
 
@@ -249,35 +280,24 @@ Remove-Item secret.json
 
 On the Mac, delete it with `rm secret.json`.
 
-### 3. Build and push the image
-
-From the project folder (`C:\Users\furqa\confluence-dr`), not the terraform folder. Use the `ecr_repository_url` value from `terraform output`.
-
-```powershell
-aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com
-docker buildx build --platform linux/amd64 -t 123456789012.dkr.ecr.us-east-1.amazonaws.com/confluence-dr:latest --push .
-```
-
-Replace the account id with yours. `--push` needs a recent Docker Desktop.
-
 ### 4. Run it once, on purpose
 
 ```powershell
 cd C:\Users\furqa\confluence-dr\terraform
-aws ecs run-task --cli-input-json file://run-task.generated.json
+terraform output -raw run_once_hint
 ```
 
-Watch the log in the AWS console: CloudWatch → Log groups → `/ecs/confluence-dr`.
+Copy the printed command and run it. Then open the Step Functions console, open `confluence-dr-weekly`, and watch the execution.
 
-Or:
+Lambda logs are in CloudWatch:
 
 ```powershell
-aws logs tail /ecs/confluence-dr --follow
+aws logs tail /aws/lambda/confluence-dr-publish --follow
 ```
 
-A successful run ends with `Published daily/YYYY-MM-DD/`. Reload the site and confirm that date.
+A successful publish ends with `Catalog lists` and the date. Reload the site and confirm that date.
 
-After that, EventBridge starts the same task every day. The home page keeps 14 dates. The script deletes older `daily/` folders.
+After that, the Sunday schedule runs the same workflow. You do not need to start it by hand.
 
 ## Moving the demo to the Mac
 
@@ -300,13 +320,16 @@ Edit `basic_auth_password` in `terraform.tfvars`, run `terraform apply`, and tel
 | Password prompt, then AccessDenied XML | Publish has not uploaded `index.html` yet, or you opened a date that is not in the list. |
 | Password prompt repeats | The password does not match `terraform.tfvars`, or CloudFront is still finishing. Wait five minutes and try again. |
 | `BucketNotEmpty` on destroy | The copies are still in the bucket. Empty the bucket in the S3 console, then run `terraform destroy` again. |
-| Task fails immediately in CloudWatch | The image was not pushed, or `secret.json` was missing a field. The log line names which one. |
+| Terraform says to build the Lambda package | Run `py -3 build_lambda.py` in the project folder, then apply again. |
+| Weekly execution fails immediately | The secret is missing or a field name is wrong. Check `/aws/lambda/confluence-dr-start`. |
+| Publish fails with a disk or timeout error | The zip is over 10 GB, or the upload took longer than 15 minutes. |
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `export_space.py` | Export, local preview, and S3 upload |
+| `lambda_handler.py` | The three steps Step Functions calls |
+| `build_lambda.py` | Builds `terraform/lambda.zip` |
 | `.env` | Confluence token and bucket name on your machine |
-| `terraform/` | Private bucket, CloudFront, shared password, optional daily job |
-| `Dockerfile` | The image the daily job runs |
+| `terraform/` | Private bucket, CloudFront, shared password, optional weekly job |

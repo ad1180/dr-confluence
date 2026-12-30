@@ -15,14 +15,14 @@ output "distribution_id" {
   value = aws_cloudfront_distribution.site.id
 }
 
-output "ecr_repository_url" {
-  value = try(aws_ecr_repository.export[0].repository_url, null)
-}
-
 output "secret_name" {
   value = try(aws_secretsmanager_secret.confluence[0].name, null)
 }
 
+output "state_machine_arn" {
+  value = try(aws_sfn_state_machine.weekly[0].arn, null)
+}
+
 output "run_once_hint" {
-  value = var.enable_daily_job ? "aws ecs run-task --cli-input-json file://run-task.generated.json" : "Daily job is off. Set enable_daily_job = true when you are ready."
+  value = var.enable_weekly_job ? "aws stepfunctions start-execution --state-machine-arn ${aws_sfn_state_machine.weekly[0].arn}" : "Weekly job is off. Set enable_weekly_job = true when you are ready."
 }

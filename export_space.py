@@ -13,6 +13,7 @@ import html
 import os
 import shutil
 import sys
+import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -149,7 +150,7 @@ def build_catalog(space_key: str, dates: list[str], generated_at: str) -> str:
 </head>
 <body>
   <h1>Offline copies of {html.escape(space_key)}</h1>
-  <p>Each link is a full HTML export. Open a date, then use its page list. Updated {html.escape(generated_at)} UTC.</p>
+  <p>Each link is a full HTML export. Open a date, then use its page list. The newest two copies are kept. Updated {html.escape(generated_at)} UTC.</p>
   <ul>
 {items}
   </ul>
@@ -187,7 +188,8 @@ def _check(response, what: str) -> None:
         raise ExportError(f"Confluence returned {response.status_code} while {what}.")
 
 
-def start_export(session, base: str, space_key: str, timeout_minutes: int) -> str:
+def begin_export(session, base: str, space_key: str) -> str:
+    """Submit the HTML export form and return the absolute progress URL."""
     form_url = wiki_url(base, f"/spaces/exportspacehtml.action?key={space_key}")
     print(f"Asking Confluence for the HTML export form for {space_key}...")
     response = session.get(form_url, timeout=(30, 120), allow_redirects=True)
@@ -227,7 +229,41 @@ def start_export(session, base: str, space_key: str, timeout_minutes: int) -> st
             f"The page started with: {snippet}"
         )
 
-    poll = wiki_url(base, started.poll_uri)
+    return wiki_url(base, started.poll_uri)
+
+
+def check_export(session, base: str, poll_url: str) -> dict:
+    """Ask Confluence once whether the export zip is ready."""
+    progress = session.get(poll_url, timeout=(30, 120))
+    _check(progress, "checking export progress")
+    try:
+        payload = progress.json()
+    except ValueError as exc:
+        raise ExportError("Confluence returned a progress page that was not JSON.") from exc
+    message = str(payload.get("message") or "")
+    if payload.get("complete"):
+        link = parse_form(message).download_href
+        if not link:
+            raise ExportError(
+                "The export finished without a download link. "
+                f"Confluence said: {' '.join(message.split())[:300]}"
+            )
+        return {
+            "complete": True,
+            "download_url": wiki_url(base, link),
+            "percent": payload.get("percentageComplete", 100),
+            "message": "ready",
+        }
+    return {
+        "complete": False,
+        "download_url": "",
+        "percent": payload.get("percentageComplete", "?"),
+        "message": " ".join(message.split())[:120],
+    }
+
+
+def start_export(session, base: str, space_key: str, timeout_minutes: int) -> str:
+    poll = begin_export(session, base, space_key)
     deadline = time.monotonic() + timeout_minutes * 60
     while True:
         if time.monotonic() > deadline:
@@ -235,25 +271,11 @@ def start_export(session, base: str, space_key: str, timeout_minutes: int) -> st
                 f"The export was still running after {timeout_minutes} minutes. "
                 "Run again later, or raise --timeout-minutes."
             )
-        progress = session.get(poll, timeout=(30, 120))
-        _check(progress, "checking export progress")
-        try:
-            payload = progress.json()
-        except ValueError as exc:
-            raise ExportError("Confluence returned a progress page that was not JSON.") from exc
-        message = str(payload.get("message") or "")
-        if payload.get("complete"):
-            link = parse_form(message).download_href
-            if not link:
-                raise ExportError(
-                    "The export finished without a download link. "
-                    f"Confluence said: {' '.join(message.split())[:300]}"
-                )
+        status = check_export(session, base, poll)
+        if status["complete"]:
             print("Export zip is ready.")
-            return wiki_url(base, link)
-        percent = payload.get("percentageComplete", "?")
-        short = " ".join(message.split())[:120]
-        print(f"  {percent}% {short}", flush=True)
+            return status["download_url"]
+        print(f"  {status['percent']}% {status['message']}", flush=True)
         time.sleep(5)
 
 
@@ -391,9 +413,74 @@ def delete_prefix(client, bucket: str, prefix: str) -> None:
     print(f"Deleted s3://{bucket}/{prefix}")
 
 
-def publish(site: Path, bucket: str, region: str, space_key: str, retention: int, today: str) -> None:
-    client = _s3_client(region)
-    upload_tree(client, bucket, site, f"daily/{today}/")
+def _safe_zip_parts(name: str) -> list[str]:
+    cleaned = name.replace("\\", "/")
+    parts = [part for part in cleaned.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts) or ":" in parts[0]:
+        raise ExportError(f"Refusing unsafe zip entry: {name}")
+    return parts
+
+
+def zip_site_root(archive: zipfile.ZipFile) -> list[str]:
+    """Return the folder parts that contain the shallowest index.html."""
+    indexes: list[list[str]] = []
+    for info in archive.infolist():
+        name = info.filename.replace("\\", "/")
+        if not name or name.endswith("/"):
+            continue
+        parts = _safe_zip_parts(name)
+        if parts[-1] == "index.html":
+            indexes.append(parts[:-1])
+    if not indexes:
+        raise ExportError("The zip did not contain index.html.")
+    return min(indexes, key=len)
+
+
+def upload_zip(client, bucket: str, zip_path: Path, prefix: str) -> int:
+    """Upload the HTML export straight from the zip, without unpacking it to disk."""
+    uploaded = 0
+    with zipfile.ZipFile(zip_path) as archive:
+        uncompressed = sum(info.file_size for info in archive.infolist())
+        if uncompressed > MAX_UNCOMPRESSED_BYTES:
+            raise ExportError(
+                f"The zip expands to {uncompressed / 1_000_000_000:.1f} GB, "
+                "over the 40 GB safety stop."
+            )
+        root = zip_site_root(archive)
+        print(f"Uploading zip contents to s3://{bucket}/{prefix}")
+        for info in archive.infolist():
+            name = info.filename.replace("\\", "/")
+            if not name or name == "/" or name.endswith("/"):
+                continue
+            parts = _safe_zip_parts(name)
+            if parts[: len(root)] != root:
+                continue
+            relative = parts[len(root) :]
+            if not relative:
+                continue
+            key = prefix + "/".join(relative)
+            with archive.open(info) as source, tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as body:
+                shutil.copyfileobj(source, body)
+                body.seek(0)
+                client.upload_fileobj(
+                    body,
+                    bucket,
+                    key,
+                    ExtraArgs={
+                        "ContentType": content_type(Path(relative[-1])),
+                        "CacheControl": "no-cache",
+                    },
+                )
+            uploaded += 1
+            if uploaded % 25 == 0:
+                print(f"  {uploaded} files")
+    if uploaded == 0:
+        raise ExportError("The zip contained no files to upload.")
+    print(f"  {uploaded} files")
+    return uploaded
+
+
+def finish_publish(client, bucket: str, space_key: str, retention: int, today: str) -> None:
     keep = dates_to_keep(list_daily_dates(client, bucket), today, retention)
     catalog = build_catalog(space_key, keep, datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"))
     client.put_object(
@@ -403,10 +490,16 @@ def publish(site: Path, bucket: str, region: str, space_key: str, retention: int
         ContentType="text/html; charset=utf-8",
         CacheControl="no-cache",
     )
-    print(f"Catalog lists {len(keep)} day(s).")
+    print(f"Catalog lists {len(keep)} copy(ies).")
     for day in list_daily_dates(client, bucket):
         if day not in keep:
             delete_prefix(client, bucket, f"daily/{day}/")
+
+
+def publish(site: Path, bucket: str, region: str, space_key: str, retention: int, today: str) -> None:
+    client = _s3_client(region)
+    upload_tree(client, bucket, site, f"daily/{today}/")
+    finish_publish(client, bucket, space_key, retention, today)
 
 
 def preview(site: Path) -> None:
@@ -449,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     space_key = require("CONFLUENCE_SPACE_KEY")
     region = os.environ.get("AWS_REGION", "us-east-1").strip() or "us-east-1"
     bucket = os.environ.get("S3_BUCKET", "").strip()
-    retention = int(os.environ.get("RETENTION_DAYS", "14"))
+    retention = int(os.environ.get("RETENTION_COPIES") or os.environ.get("RETENTION_DAYS") or "2")
     if args.publish and not bucket:
         raise ExportError("S3_BUCKET is empty. Set it in .env before using --publish.")
 

@@ -9,5 +9,6 @@ __pycache__/
 *.tfstate.*
 *.tfstate.backup
 terraform.tfvars
-run-task.generated.json
+build/
+terraform/lambda.zip
 .DS_Store

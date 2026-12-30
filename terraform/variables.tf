@@ -1,5 +1,5 @@
 variable "aws_region" {
-  description = "AWS region for the bucket and the daily job. CloudFront itself is global."
+  description = "AWS region for the bucket and the weekly job. CloudFront itself is global."
   type        = string
   default     = "us-east-1"
 }
@@ -39,26 +39,26 @@ variable "basic_auth_password" {
   }
 }
 
-variable "retention_days" {
-  description = "How many daily folders to keep. The export script deletes older ones."
+variable "retention_copies" {
+  description = "How many dated copies to keep in S3. The default keeps this week and the previous one."
   type        = number
-  default     = 14
+  default     = 2
   validation {
-    condition     = var.retention_days >= 1 && var.retention_days <= 90
-    error_message = "Keep between 1 and 90 daily copies."
+    condition     = var.retention_copies >= 1 && var.retention_copies <= 8
+    error_message = "Keep between 1 and 8 copies."
   }
 }
 
-variable "enable_daily_job" {
-  description = "Create the scheduled Fargate task. Leave false until the laptop export works."
+variable "enable_weekly_job" {
+  description = "Create the weekly Step Functions job. Leave false until the laptop export works."
   type        = bool
   default     = false
 }
 
 variable "schedule_expression" {
-  description = "EventBridge schedule in UTC. The default is 06:00 UTC every day."
+  description = "EventBridge schedule in UTC. The default is 06:00 UTC every Sunday."
   type        = string
-  default     = "cron(0 6 * * ? *)"
+  default     = "cron(0 6 ? * SUN *)"
 }
 
 variable "force_destroy" {
