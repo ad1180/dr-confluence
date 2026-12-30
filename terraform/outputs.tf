@@ -24,5 +24,5 @@ output "state_machine_arn" {
 }
 
 output "run_once_hint" {
-  value = var.enable_weekly_job ? "aws stepfunctions start-execution --state-machine-arn ${aws_sfn_state_machine.weekly[0].arn}" : "Weekly job is off. Set enable_weekly_job = true when you are ready."
+  value = var.enable_weekly_job ? "aws stepfunctions start-execution --state-machine-arn ${aws_sfn_state_machine.weekly[0].arn}\nWork Mac: gds aws <account-role> -- aws stepfunctions start-execution --state-machine-arn ${aws_sfn_state_machine.weekly[0].arn}" : "Weekly job is off. Set enable_weekly_job = true when you are ready."
 }

@@ -153,7 +153,11 @@ winget install Hashicorp.Terraform
 
 Close the terminal and open a new one so `aws` and `terraform` are on PATH.
 
-### 2. Create an access key and configure the CLI
+### 2. Sign in to AWS
+
+The personal free-tier account on Windows uses the normal AWS CLI. The work Mac uses GDS AWS. Pick the path for the machine you are on.
+
+#### Personal test account on Windows
 
 In the AWS console, use an IAM user with administrator access on this test account. Do not create an access key for the root user.
 
@@ -165,6 +169,28 @@ aws sts get-caller-identity
 ```
 
 `aws configure` asks for the access key, the secret key, the region (`eu-west-2` for London, which is what this test account uses), and the output format (`json`). The identity command should print your account id.
+
+#### Work Mac with GDS AWS
+
+The shell alias is `gds='gds-cli'`. Replace `<account-role>` with the account and role you already use, for example the name you pass to `gds aws`.
+
+Load temporary credentials into this terminal session:
+
+```bash
+eval "$(gds aws <account-role> -e --art 8h)"
+export AWS_REGION=eu-west-2
+aws sts get-caller-identity
+```
+
+Use the region of that GDS account if it is not `eu-west-2`. The identity command should print the work account id.
+
+Terraform and `python export_space.py --publish` use those exported credentials. Run them in the same terminal. The credentials expire, so run the `eval` again if AWS later says the session is invalid.
+
+A single AWS CLI command can also be run without exporting credentials:
+
+```bash
+gds aws <account-role> -- aws sts get-caller-identity
+```
 
 ### 3. Choose a bucket name and a password
 
@@ -182,7 +208,16 @@ Set `bucket_name` and `basic_auth_password` (at least 12 characters, no colon). 
 
 ### 4. Create the site
 
+On Windows, in the terminal where `aws sts get-caller-identity` worked:
+
 ```powershell
+terraform init
+terraform apply
+```
+
+On the work Mac, in the terminal where you ran the `gds` `eval`:
+
+```bash
 terraform init
 terraform apply
 ```
@@ -201,11 +236,21 @@ S3_BUCKET=the-bucket-name-from-terraform
 RETENTION_COPIES=2
 ```
 
-From the project folder, with the virtual environment active:
+From the project folder, with the virtual environment active.
+
+Windows:
 
 ```powershell
 cd C:\Users\furqa\confluence-dr
 .\.venv\Scripts\Activate.ps1
+python export_space.py --publish
+```
+
+Work Mac, in the terminal where the `gds` credentials are loaded:
+
+```bash
+cd ~/confluence-dr
+source .venv/bin/activate
 python export_space.py --publish
 ```
 
@@ -255,6 +300,16 @@ retention_copies  = 2
 
 The schedule is Sunday 06:00 UTC. Change `schedule_expression` if you want another day. EventBridge uses UTC.
 
+On the work Mac, load GDS credentials first, then apply from the `terraform` folder:
+
+```bash
+eval "$(gds aws <account-role> -e --art 8h)"
+export AWS_REGION=eu-west-2
+terraform apply
+```
+
+On the personal Windows account:
+
 ```powershell
 cd C:\Users\furqa\confluence-dr\terraform
 terraform apply
@@ -273,12 +328,19 @@ Create `secret.json` in the terraform folder (it is gitignored):
 }
 ```
 
+Personal Windows account:
+
 ```powershell
 aws secretsmanager put-secret-value --secret-id confluence-dr/export --secret-string file://secret.json
 Remove-Item secret.json
 ```
 
-On the Mac, delete it with `rm secret.json`.
+Work Mac, after the `gds` `eval`:
+
+```bash
+gds aws <account-role> -- aws secretsmanager put-secret-value --secret-id confluence-dr/export --secret-string file://secret.json
+rm secret.json
+```
 
 ### 4. Run it once, on purpose
 
@@ -287,12 +349,20 @@ cd C:\Users\furqa\confluence-dr\terraform
 terraform output -raw run_once_hint
 ```
 
-Copy the printed command and run it. Then open the Step Functions console, open `confluence-dr-weekly`, and watch the execution.
+Copy the printed command and run it. On the work Mac, prefix that command with `gds aws <account-role> --`. Then open the Step Functions console, open `confluence-dr-weekly`, and watch the execution. On the work Mac you can open the console with `gds aws <account-role> -l`.
 
-Lambda logs are in CloudWatch:
+Lambda logs are in CloudWatch.
+
+Personal Windows account:
 
 ```powershell
 aws logs tail /aws/lambda/confluence-dr-publish --follow
+```
+
+Work Mac:
+
+```bash
+gds aws <account-role> -- aws logs tail /aws/lambda/confluence-dr-publish --follow
 ```
 
 A successful publish ends with `Catalog lists` and the date. Reload the site and confirm that date.
@@ -303,11 +373,11 @@ After that, the Sunday schedule runs the same workflow. You do not need to start
 
 Copy the project folder, including `.env` and `terraform/terraform.tfvars`. Leave `.venv` behind and create a new one (`python3 -m venv .venv`).
 
-For a company AWS account later: install the CLI, run `aws configure` with that account’s keys, pick a new `bucket_name`, keep `force_destroy = false`, and run Part B again. The Confluence script does not change.
+For the work GDS account: assume the role with `gds aws <account-role>`, pick a new `bucket_name`, keep `force_destroy = false`, and run Part B again. The Confluence script does not change. Do not run `aws configure` for that account.
 
 ## Changing the password
 
-Edit `basic_auth_password` in `terraform.tfvars`, run `terraform apply`, and tell the team. The next browser request asks for the new password.
+Edit `basic_auth_password` in `terraform.tfvars`, run `terraform apply`, and tell the team. On the work Mac, load the GDS credentials in that terminal before `terraform apply`. The next browser request asks for the new password.
 
 ## If something fails
 
@@ -316,7 +386,7 @@ Edit `basic_auth_password` in `terraform.tfvars`, run `terraform apply`, and tel
 | Login page, or HTTP 401 / 403 | Create a classic API token without scopes. Check the email and the site address. |
 | “export form did not include a token” | Check `CONFLUENCE_SPACE_KEY`. Confirm this user can open Export space in the UI. |
 | Export still running at 90 minutes | `python export_space.py --timeout-minutes 180` |
-| `Could not use S3 bucket` | `aws sts get-caller-identity`, then make `S3_BUCKET` match `bucket_name`. |
+| `Could not use S3 bucket` | On Windows run `aws sts get-caller-identity`. On the work Mac run `gds aws <account-role> -- aws sts get-caller-identity`. Then make `S3_BUCKET` match `bucket_name`. |
 | Password prompt, then AccessDenied XML | Publish has not uploaded `index.html` yet, or you opened a date that is not in the list. |
 | Password prompt repeats | The password does not match `terraform.tfvars`, or CloudFront is still finishing. Wait five minutes and try again. |
 | `BucketNotEmpty` on destroy | The copies are still in the bucket. Empty the bucket in the S3 console, then run `terraform destroy` again. |

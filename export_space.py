@@ -354,8 +354,9 @@ def check_aws(bucket: str, region: str) -> None:
         boto3.client("s3", region_name=region).head_bucket(Bucket=bucket)
     except (BotoCoreError, ClientError) as exc:
         raise ExportError(
-            f"Could not use S3 bucket {bucket}. Run `aws sts get-caller-identity` "
-            f"and check S3_BUCKET. Details: {exc}"
+            f"Could not use S3 bucket {bucket}. On Windows run `aws sts get-caller-identity`. "
+            f"On the work Mac run `gds aws <account-role> -- aws sts get-caller-identity`. "
+            f"Then check S3_BUCKET. Details: {exc}"
         ) from exc
 
 
