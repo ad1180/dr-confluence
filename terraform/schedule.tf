@@ -357,3 +357,72 @@ resource "aws_cloudwatch_event_target" "weekly" {
   arn      = aws_sfn_state_machine.weekly[0].arn
   role_arn = aws_iam_role.events[0].arn
 }
+
+resource "aws_sns_topic" "export" {
+  count = var.enable_weekly_job ? 1 : 0
+  name  = "${var.project_name}-export"
+}
+
+resource "aws_sns_topic_subscription" "export_email" {
+  count     = var.enable_weekly_job ? 1 : 0
+  topic_arn = aws_sns_topic.export[0].arn
+  protocol  = "email"
+  endpoint  = var.notification_email
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", var.notification_email))
+      error_message = "Set notification_email in terraform.tfvars before enabling the weekly job."
+    }
+  }
+}
+
+resource "aws_cloudwatch_event_rule" "export_result" {
+  count       = var.enable_weekly_job ? 1 : 0
+  name        = "${var.project_name}-export-result"
+  description = "Email when the weekly Confluence export succeeds or fails"
+  event_pattern = jsonencode({
+    source      = ["aws.states"]
+    detail-type = ["Step Functions Execution Status Change"]
+    detail = {
+      stateMachineArn = [aws_sfn_state_machine.weekly[0].arn]
+      status          = ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"]
+    }
+  })
+}
+
+resource "aws_sns_topic_policy" "export" {
+  count = var.enable_weekly_job ? 1 : 0
+  arn   = aws_sns_topic.export[0].arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "AllowEventBridge"
+      Effect    = "Allow"
+      Principal = { Service = "events.amazonaws.com" }
+      Action    = "sns:Publish"
+      Resource  = aws_sns_topic.export[0].arn
+      Condition = {
+        ArnEquals = { "aws:SourceArn" = aws_cloudwatch_event_rule.export_result[0].arn }
+      }
+    }]
+  })
+}
+
+resource "aws_cloudwatch_event_target" "export_email" {
+  count = var.enable_weekly_job ? 1 : 0
+  rule  = aws_cloudwatch_event_rule.export_result[0].name
+  arn   = aws_sns_topic.export[0].arn
+
+  input_transformer {
+    input_paths = {
+      status = "$.detail.status"
+      name   = "$.detail.name"
+      start  = "$.detail.startDate"
+      stop   = "$.detail.stopDate"
+    }
+    input_template = "\"Confluence weekly copy: <status>. Execution <name>. Started <start>. Stopped <stop>. If the status is not SUCCEEDED, open Step Functions confluence-dr-weekly and the Lambda logs.\""
+  }
+
+  depends_on = [aws_sns_topic_policy.export]
+}

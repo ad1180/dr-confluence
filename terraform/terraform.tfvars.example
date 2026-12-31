@@ -5,3 +5,4 @@ basic_auth_password   = "replace-with-a-long-shared-password"
 retention_copies      = 2
 enable_weekly_job     = false
 schedule_expression   = "cron(0 6 ? * SUN *)"
+notification_email    = "you@example.com"

@@ -14,7 +14,7 @@ This matches the current requirements:
 1. A Python script you can run on Windows now and on the Mac later.
 2. A private S3 bucket, served over HTTPS by CloudFront.
 3. A home page that lists each copy. Each copy is a full HTML export.
-4. An optional weekly job in AWS. Step Functions starts it, waits while Confluence builds the zip, and Lambda uploads the HTML files to S3. The laptop does not have to be on.
+4. An optional weekly job in AWS. Step Functions starts it, waits while Confluence builds the zip, and Lambda uploads the HTML files to S3. The laptop does not have to be on. The job emails you when the run succeeds or fails.
 
 The job has to succeed while Confluence is up. During an outage the team reads the latest copy that already finished.
 
@@ -46,6 +46,7 @@ Your personal space export on this machine is about 0.15 MB. Two copies of that 
 | Lambda | 1 million requests and 400,000 GB-seconds free each month, if that allowance still applies to the account | $0 if the free allowance applies | usually still inside that allowance for one run a week |
 | Secrets Manager | $0.40 per secret per month | $0.40 once the weekly job is on | $0.40 once the weekly job is on |
 | CloudWatch logs | small at this volume | under $0.05 | under $0.05 |
+| SNS email | first 1,000 email notifications a month free | $0 | $0 |
 
 With the weekly job off, the site is S3 plus CloudFront, and a space this small costs well under $1 a month.
 
@@ -277,6 +278,11 @@ The weekly run is automatic after this setup:
 3. Step Functions waits 15 seconds and checks again, until the zip is ready or 2 hours have passed.
 4. Lambda downloads the zip and uploads the HTML files to S3.
 5. The home page keeps the newest two dated copies. Older copies are deleted.
+6. SNS emails `notification_email` when that run succeeds, fails, times out, or is stopped.
+
+The laptop commands in Part A and Part B do not send email. Only the weekly AWS job does.
+
+A run that never starts, for example because the Sunday schedule itself fails, does not produce a Step Functions result and therefore does not send this email.
 
 ### 1. Build the Lambda package
 
@@ -294,9 +300,12 @@ This writes `terraform\lambda.zip`. Run it again whenever `export_space.py` or `
 In `terraform.tfvars`:
 
 ```hcl
-enable_weekly_job = true
-retention_copies  = 2
+enable_weekly_job  = true
+retention_copies   = 2
+notification_email = "you@example.com"
 ```
+
+Use the address that should receive the success and failure emails.
 
 The schedule is Sunday 06:00 UTC. Change `schedule_expression` if you want another day. EventBridge uses UTC.
 
@@ -367,7 +376,9 @@ gds aws <account-role> -- aws logs tail /aws/lambda/confluence-dr-publish --foll
 
 A successful publish ends with `Catalog lists` and the date. Reload the site and confirm that date.
 
-After that, the Sunday schedule runs the same workflow. You do not need to start it by hand.
+After `terraform apply`, AWS sends a subscription email to `notification_email`. Open it and choose **Confirm subscription**. Until that click, success and failure emails are not delivered.
+
+After that, the Sunday schedule runs the same workflow. You do not need to start it by hand. A successful run sends an email whose status is `SUCCEEDED`. A failed run sends `FAILED`, `TIMED_OUT`, or `ABORTED`.
 
 ## Moving the demo to the Mac
 
@@ -392,6 +403,7 @@ Edit `basic_auth_password` in `terraform.tfvars`, run `terraform apply`, and tel
 | `BucketNotEmpty` on destroy | The copies are still in the bucket. Empty the bucket in the S3 console, then run `terraform destroy` again. |
 | Terraform says to build the Lambda package | Run `py -3 build_lambda.py` in the project folder, then apply again. |
 | Weekly execution fails immediately | The secret is missing or a field name is wrong. Check `/aws/lambda/confluence-dr-start`. |
+| No success or failure email | Confirm the SNS subscription email. Check spam. Alerts start only after the weekly job is applied. |
 | Publish fails with a disk or timeout error | The zip is over 10 GB, or the upload took longer than 15 minutes. |
 
 ## Files

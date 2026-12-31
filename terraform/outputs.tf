@@ -23,6 +23,14 @@ output "state_machine_arn" {
   value = try(aws_sfn_state_machine.weekly[0].arn, null)
 }
 
+output "notification_email" {
+  value = var.enable_weekly_job ? var.notification_email : null
+}
+
+output "confirm_subscription" {
+  value = var.enable_weekly_job ? "Open the AWS email sent to ${var.notification_email} and confirm the subscription. Alerts are not delivered until that link is clicked." : null
+}
+
 output "run_once_hint" {
   value = var.enable_weekly_job ? "aws stepfunctions start-execution --state-machine-arn ${aws_sfn_state_machine.weekly[0].arn}\nWork Mac: gds aws <account-role> -- aws stepfunctions start-execution --state-machine-arn ${aws_sfn_state_machine.weekly[0].arn}" : "Weekly job is off. Set enable_weekly_job = true when you are ready."
 }

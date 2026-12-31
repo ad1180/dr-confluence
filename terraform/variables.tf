@@ -61,6 +61,12 @@ variable "schedule_expression" {
   default     = "cron(0 6 ? * SUN *)"
 }
 
+variable "notification_email" {
+  description = "Address that receives an email when the weekly export succeeds or fails. Required when enable_weekly_job is true."
+  type        = string
+  default     = ""
+}
+
 variable "force_destroy" {
   description = "Allow terraform destroy to delete the bucket even when copies are in it. Leave false on a real account."
   type        = bool
